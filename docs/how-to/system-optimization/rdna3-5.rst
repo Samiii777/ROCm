@@ -271,3 +271,121 @@ provide different support levels.
   - Fedora 43
   - Ubuntu 26.04
   - Arch Linux 2026.02.01
+.. _rdna35-pytorch-tuning:
+
+PyTorch and ML workload tuning on RDNA3.5 APUs
+==============================================
+
+This section documents settings, environment variables, and known issues that
+specifically affect PyTorch and other machine learning workloads running on
+RDNA3.5 APUs (gfx1150, gfx1151, gfx1152), including AMD Ryzen AI Max+ 395
+(Strix Halo) systems.
+
+For the per-release PyTorch feature matrix and AOTriton support level for
+each architecture, see
+:doc:`/compatibility/ml-compatibility/pytorch-compatibility`.
+
+Enabling AOTriton flash attention on gfx1151
+--------------------------------------------
+
+PyTorch's ``torch.nn.functional.scaled_dot_product_attention`` (SDPA) on AMD
+GPUs is backed by `AOTriton <https://github.com/ROCm/aotriton>`_. Starting
+with AOTriton 0.10b (shipped with PyTorch 2.7/2.8 + ROCm 7.0 and later),
+gfx1151, gfx1150, gfx1101, and gfx1200 are supported as **experimental**
+targets.
+
+Because experimental targets are not enabled by default, AMD Ryzen AI Max+
+(gfx1151) users must opt in by setting the following environment variable
+before importing PyTorch:
+
+.. code-block:: shell
+
+   export TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1
+
+When this flag is set, SDPA will dispatch to the AOTriton flash attention
+implementation instead of the math-fallback path. For the typical
+attention shapes used by transformer training and inference workloads,
+this can produce a substantial latency reduction (often more than an
+order of magnitude) compared to the unfused fallback.
+
+.. note::
+
+   The "experimental" label refers to the level of AOTriton validation
+   coverage on gfx1151 -- not to the stability of the kernels themselves.
+   If you observe numerical issues that disappear when this variable is
+   unset, please open an issue against
+   `ROCm/aotriton <https://github.com/ROCm/aotriton/issues>`_ with a
+   minimal reproducer.
+
+``HSA_OVERRIDE_GFX_VERSION`` is not required for gfx1151
+--------------------------------------------------------
+
+Older community guides for running ROCm on consumer Radeon hardware often
+recommend exporting ``HSA_OVERRIDE_GFX_VERSION`` (for example,
+``HSA_OVERRIDE_GFX_VERSION=11.0.0``) so that the runtime would load
+kernels built for a different, officially supported architecture.
+
+This workaround is **not required and not recommended** for gfx1151 with
+the supported ROCm releases listed above. AMD-released ROCm packages and
+the matching PyTorch wheels ship native gfx1151 kernels; overriding the
+target with ``HSA_OVERRIDE_GFX_VERSION`` will load kernels for the wrong
+architecture and can cause incorrect results, hangs, or crashes.
+
+If your shell profile sets ``HSA_OVERRIDE_GFX_VERSION``, unset it before
+running ROCm or PyTorch workloads on a gfx1151 system:
+
+.. code-block:: shell
+
+   unset HSA_OVERRIDE_GFX_VERSION
+
+``PYTORCH_HIP_ALLOC_CONF`` defaults
+-----------------------------------
+
+The PyTorch HIP caching allocator is controlled by the
+``PYTORCH_HIP_ALLOC_CONF`` environment variable. Some third-party shell
+profiles, container images, or installation guides set values that are not
+compatible with the current PyTorch ROCm builds (for example,
+``backend:malloc``), which can cause PyTorch to abort during the first
+GPU allocation.
+
+If PyTorch crashes immediately on startup with an allocator-related
+error, verify the variable and clear it to fall back to the default
+caching allocator:
+
+.. code-block:: shell
+
+   echo "$PYTORCH_HIP_ALLOC_CONF"
+   unset PYTORCH_HIP_ALLOC_CONF
+
+The PyTorch defaults are tuned for typical training and inference
+workloads and should be the starting point for performance tuning.
+
+Numerical stability with bfloat16
+---------------------------------
+
+Bfloat16 (``bf16``) has a 7-bit mantissa, which makes it more sensitive to
+hyperparameter choices than ``float16`` or ``float32`` for training-time
+operations such as gradient accumulation, optimizer state updates, and
+attention with very small head dimensions. Symptoms can include ``NaN``
+losses appearing after a few hundred to a few thousand steps, sometimes
+non-deterministically.
+
+When training in ``bf16`` on RDNA3.5 APUs, a few generally safer defaults
+are:
+
+- Keep optimizer state (``Adam``/``AdamW`` moments) in ``float32``.
+- Accumulate gradients and reductions in ``float32`` where the framework
+  exposes the option.
+- Avoid head dimensions smaller than 64 unless the model has been
+  validated end-to-end at that shape.
+- Prefer ``Adam`` ``beta2`` values in the standard 0.95-0.999 range and
+  validate any value below 0.97 for your specific recipe.
+
+Reproducible numerical issues that you believe are specific to AMD GPUs
+(rather than to bf16 in general) should be filed against the relevant
+component: AOTriton kernels at
+`ROCm/aotriton <https://github.com/ROCm/aotriton/issues>`_, the PyTorch
+ROCm fork at `ROCm/pytorch <https://github.com/ROCm/pytorch/issues>`_,
+or the umbrella ROCm tracker at
+`ROCm/ROCm <https://github.com/ROCm/ROCm/issues>`_ with a minimal
+reproducer and the exact ROCm, PyTorch, and kernel versions.
